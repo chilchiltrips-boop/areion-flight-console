@@ -34,3 +34,10 @@ export function ppmPracticeIssue({fresh,live,centerDone,endpointsDone,directions
   if(!modes.has(1)||!modes.has(2))return 'Observe both Angle and Rate using the configured mode switch.';
   return '';
 }
+
+// The last setup page is ESC calibration; restart/readback stays on that page.
+export const wizardSteps=Object.freeze(['Connection & safety','Hardware','IMU calibration','Input source','Transmitter setup','Flight modes & PID','Review & save','ESC calibration']);
+export const transmitterSteps=Object.freeze(['Receiver link','Stick centers','Stick endpoints','Channel direction','Mode switch','Arming & timeouts','Verify input']);
+export function escSchedulingAllowed({allSaved,inWizard,finalStep,receiptMatches,setupReady}){
+  return !!allSaved&&(inWizard?!!finalStep&&!!receiptMatches:setupReady===true);
+}

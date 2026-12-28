@@ -63,3 +63,19 @@ test('PPM classroom practice completion does not require numeric target or a los
   assert.match(ppmPracticeIssue({...inputs,live:{...live,armed:1}}),/disarmed/);
   assert.match(ppmPracticeIssue({...inputs,fresh:false}),/PPM receiver/);
 });
+
+test('ESC calibration is last, after PID and verified settings saves',async()=>{
+  const {wizardSteps,transmitterSteps,escSchedulingAllowed}=await import('../web/d4/model.js');
+  assert.equal(transmitterSteps.length,7);
+  assert.ok(!transmitterSteps.some(s=>/loss/i.test(s)));
+  assert.equal(wizardSteps.at(-1),'ESC calibration');
+  assert.equal(wizardSteps.at(-2),'Review & save');
+  assert.equal(wizardSteps.at(-3),'Flight modes & PID');
+  const ctx={allSaved:true,inWizard:true,finalStep:true,receiptMatches:true,setupReady:false};
+  assert.equal(escSchedulingAllowed(ctx),true);
+  assert.equal(escSchedulingAllowed({...ctx,finalStep:false}),false);
+  assert.equal(escSchedulingAllowed({...ctx,receiptMatches:false}),false);
+  assert.equal(escSchedulingAllowed({...ctx,allSaved:false}),false);
+  assert.equal(escSchedulingAllowed({...ctx,inWizard:false,setupReady:false}),false);
+  assert.equal(escSchedulingAllowed({...ctx,inWizard:false,setupReady:true}),true);
+});
