@@ -191,3 +191,7 @@ Each index starts at 1 immediately after the revision. Limits are parser bounds.
 | 2 | offsetY | 0.02 | -0.5 | 0.5 | float32 |
 | 3 | offsetZ | 0.17 | -0.5 | 0.5 | float32 |
 
+
+
+### D4 firmware 1.0.0 additions (wire version unchanged)
+USB CDC 115200, newline-framed D4 messages; responses use the same D4 format. USB config requests run through the existing transport mutex and ownership lease. INFO returns OK,INFO,AREION_D4,1.0.0,deviceId,setupReady (0/1). USBCLAIM uses boot and nonce, only over physical USB. USBKEY returns the private stored Wi-Fi edit key only over USB when disarmed and not calibrating. USB ownership cannot be reused on Wi-Fi. USB RC and ARM commands are refused. ACT SETUP_COMPLETE persists a verified marker when all required groups are saved and the FC is disarmed, IMU healthy, gyro ready and ESC calibration not pending. Until completion, arming is inhibited but receiver telemetry works. ACT FLASH_PREP is USB-only, requires disarmed/no valid RX/gyro ready/no pending ESC, and locks outputs until reboot. The published HTTPS console origin is allowlisted, with local-network preflight support. Browser permission is still required. No OTA upload endpoint.

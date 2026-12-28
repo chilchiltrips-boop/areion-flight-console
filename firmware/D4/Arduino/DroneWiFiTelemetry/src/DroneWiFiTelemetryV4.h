@@ -55,5 +55,8 @@ private:
   static esp_err_t page(httpd_req_t*);
 
   bool route(const char*,httpd_method_t,esp_err_t (*)(httpd_req_t*));
-  std::string dispatch(const std::string&);
+  std::string dispatch(const std::string&,bool usb=false);
+  std::string serialReply;
+  size_t serialSent=0;
+  uint32_t serialAt=0;
 };

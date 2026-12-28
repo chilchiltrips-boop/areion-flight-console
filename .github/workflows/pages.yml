@@ -33,7 +33,7 @@ jobs:
         id: release
         with:
           path: build/firmware-release
-          key: areion-c6-core-3.3.7-${{ hashFiles('firmware/**', 'scripts/package-firmware.mjs', 'scripts/firmware-sources.py', 'web/firmware-release.js') }}
+          key: areion-c6-core-3.3.7-${{ hashFiles('firmware/AreionBrowserAP/**', 'firmware/libraries/**', 'scripts/package-firmware.mjs', 'scripts/firmware-sources.py', 'web/firmware-release.js') }}
       - uses: arduino/setup-arduino-cli@v2
         if: steps.release.outputs.cache-hit != 'true'
       - name: Compile and package the Areion FC A1 release
@@ -44,10 +44,33 @@ jobs:
           arduino-cli core install esp32:esp32@3.3.7 --additional-urls "$url"
           arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C6 --libraries firmware/libraries --build-path "$RUNNER_TEMP/areion-build" firmware/AreionBrowserAP
           node scripts/package-firmware.mjs "$RUNNER_TEMP/areion-build" build/firmware-release "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.7/tools/partitions/boot_app0.bin"
+      - uses: actions/cache@v4
+        id: d4release
+        with:
+          path: build/d4-release
+          key: areion-d4-c6-core-3.3.7-${{ hashFiles('firmware/D4/**', 'scripts/package-d4.mjs', 'scripts/d4-sources.py', 'web/d4/release.js', 'web/firmware-release.js') }}
+      - uses: arduino/setup-arduino-cli@v2
+        if: steps.release.outputs.cache-hit == 'true' && steps.d4release.outputs.cache-hit != 'true'
+      - name: Compile and package AREION D4
+        if: steps.d4release.outputs.cache-hit != 'true'
+        run: |
+          url=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          if ! arduino-cli core list | grep -q 'esp32:esp32'; then
+            arduino-cli core update-index --additional-urls "$url"
+            arduino-cli core install esp32:esp32@3.3.7 --additional-urls "$url"
+          fi
+          arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C6 --libraries firmware/D4/Arduino --build-path "$RUNNER_TEMP/d4-build" firmware/D4/Arduino/DroneWiFiTelemetry/examples/F450_Areion
+          node scripts/package-d4.mjs "$RUNNER_TEMP/d4-build" build/d4-release "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.7/tools/partitions/boot_app0.bin"
+      - name: Test D4 protocol and persistent setup / USB gate
+        run: |
+          s=firmware/D4/Arduino/DroneWiFiTelemetry/src
+          z=firmware/D4/Arduino/ZebjusPpm/src
+          g++ -std=c++17 -Wall -Wextra -Werror -I"$s" -I"$z" "$s/DwtCore.cpp" "$z/ZebjusRcState.cpp" firmware/D4/tests/core.cpp -o "$RUNNER_TEMP/d4-core"
+          "$RUNNER_TEMP/d4-core"
       - name: Test web console
         run: npm test
       - name: Build browser app and offline assets
-        run: node scripts/build-pages.mjs dist --require-firmware
+        run: node scripts/build-pages.mjs dist --require-firmware --require-d4
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist

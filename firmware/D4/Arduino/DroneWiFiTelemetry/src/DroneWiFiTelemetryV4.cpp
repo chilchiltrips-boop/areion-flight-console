@@ -2,6 +2,9 @@
 #include <esp_random.h>
 
 #include <cstring>
+#include <cstdio>
+#include <algorithm>
+#include "DwtVersion.h"
 
 bool DroneWiFiTelemetryV4::read(const char* k,void* d,size_t n){
   return prefs.getBytesLength(k)==n&&prefs.getBytes(k,d,n)==n;
@@ -18,7 +21,25 @@ bool DroneWiFiTelemetryV4::begin(const char* ssid,const char* pass,const char* k
     const ZebjusPpmControl::Config& base,int pin,void (*procedure)(),uint16_t port){
   baseConfig=base;
   const bool wifi=network.start(ssid,pass);
-  core.init(prefs.begin("dwt4f450",false)?this:nullptr,esp_random(),key?key:"",(pin>=0||pin==-2)&&procedure);
+  const bool opened=prefs.begin("dwt4f450",false);
+  char editKey[33]={},verify[33]={};
+  auto validKey=[](const char* s){size_t n=strnlen(s,33);return n>=16&&n<=32&&strspn(s,"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")==n;};
+  if(opened){
+    if(exists("editKey")){
+      if(!read("editKey",editKey,sizeof editKey)||!validKey(editKey))editKey[0]=0;
+    }else{
+      if(key&&validKey(key))snprintf(editKey,sizeof editKey,"%s",key);
+      else for(int i=0;i<4;i++)snprintf(editKey+8*i,9,"%08lx",(unsigned long)esp_random());
+      if(!write("editKey",editKey,sizeof editKey)||!read("editKey",verify,sizeof verify)||memcmp(editKey,verify,sizeof editKey))editKey[0]=0;
+    }
+  }
+  char deviceId[17]={};
+#ifdef DWT_HOST_TEST
+  snprintf(deviceId,sizeof deviceId,"000000000001");
+#else
+  snprintf(deviceId,sizeof deviceId,"%012llx",(unsigned long long)ESP.getEfuseMac());
+#endif
+  core.init(opened?this:nullptr,esp_random(),editKey,(pin>=0||pin==-2)&&procedure,deviceId);
   core.startupSnapshot(settings);
   // A consumed schedule is never automatically retried. Only a new local
   // confirmation after power-up can authorize the user's ESC routine.
@@ -75,15 +96,30 @@ bool DroneWiFiTelemetryV4::begin(const char* ssid,const char* pass,const char* k
   ap=web||udpOK;
   return web&&udpOK;
 }
-std::string DroneWiFiTelemetryV4::dispatch(const std::string& s){
+std::string DroneWiFiTelemetryV4::dispatch(const std::string& s,bool usb){
   if(xSemaphoreTake(networkLock,pdMS_TO_TICKS(80))!=pdTRUE) return "";
-  std::string out=core.request(s,millis(),esp_random());
+  std::string out=core.request(s,millis(),esp_random(),usb);
   xSemaphoreGive(networkLock);
   return out;
 }
 void DroneWiFiTelemetryV4::serialPoll(){
+  if(!serialReply.empty()){
+    if(uint32_t(millis()-serialAt)>1000){serialReply.clear();return;}
+    int room=Serial.availableForWrite();
+    if(room>0){
+      size_t n=std::min({size_t(room),size_t(128),serialReply.size()-serialSent});
+      serialSent+=Serial.write((const uint8_t*)serialReply.data()+serialSent,n);
+      if(serialSent==serialReply.size())serialReply.clear();
+    }
+    return;
+  }
   const char* cmd=network.readLine(Serial);
   if(!cmd) return;
+  if(!strncmp(cmd,"D4,",3)||!strcmp(cmd,"KEY SHOW")){
+    serialReply=dispatch(!strcmp(cmd,"KEY SHOW")?"D4,1,USBKEY":cmd,true);
+    if(!serialReply.empty()){serialReply+='\n';serialSent=0;serialAt=millis();}
+    return;
+  }
   const bool save=strcmp(cmd,"WIFI SAVE")==0;
   if(xSemaphoreTake(networkLock,pdMS_TO_TICKS(50))!=pdTRUE){
     Serial.println("ERR busy. Retry.");return;
@@ -116,7 +152,7 @@ void DroneWiFiTelemetryV4::pump(void* ptr){
   }
 }
 esp_err_t DroneWiFiTelemetryV4::page(httpd_req_t* req){
-  static const char info[]="{\"firmware\":\"DroneWiFiTelemetry\",\"version\":\"4.0.1\",\"protocol\":\"D4\",\"post\":\"/v4\",\"maxStations\":1}";
+  static const char info[]="{\"firmware\":\"AREION_D4\",\"version\":\"" AREION_D4_VERSION "\",\"protocol\":\"D4\",\"post\":\"/v4\",\"maxStations\":1}";
   httpd_resp_set_type(req,"application/json");
   return httpd_resp_send(req,info,sizeof(info)-1);
 }
@@ -127,12 +163,13 @@ esp_err_t DroneWiFiTelemetryV4::post(httpd_req_t* req){
     if(httpd_req_get_hdr_value_str(req,"Origin",origin,sizeof origin)!=ESP_OK||!dwt::webOrigin(origin))
       return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Unsupported origin");
     httpd_resp_set_hdr(req,"Access-Control-Allow-Origin",origin);
-    httpd_resp_set_hdr(req,"Vary","Origin");
+    httpd_resp_set_hdr(req,"Vary","Origin, Access-Control-Request-Private-Network");
   }
   if(req->method==HTTP_OPTIONS){
     if(!origin[0])return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Missing origin");
     httpd_resp_set_hdr(req,"Access-Control-Allow-Methods","POST, OPTIONS");
     httpd_resp_set_hdr(req,"Access-Control-Allow-Headers","X-DWT, Content-Type");
+    httpd_resp_set_hdr(req,"Access-Control-Allow-Private-Network","true");
     httpd_resp_set_hdr(req,"Access-Control-Max-Age","600");
     return httpd_resp_send(req,"",0);
   }
@@ -177,7 +214,7 @@ bool DroneWiFiTelemetryV4::receiveWiFiData(ZebjusPpmControl& ppm,bool healthy){
   }
   auto rx=ppm.diagnostics();
   const uint32_t now=millis();
-  bool allow=healthy&&input.storageReady&&!input.writing&&!input.gyroRequest&&!changed&&live.gyro==dwt::CAL_OK;
+  bool allow=healthy&&input.setupReady&&input.storageReady&&!input.writing&&!input.gyroRequest&&!changed&&live.gyro==dwt::CAL_OK;
   if(wifi){
     auto& f=input.frame;
     bool window=input.gateId&&uint32_t(now-input.gateTime)<uint32_t(setting(dwt::ARMING,0))+4000;
@@ -202,7 +239,7 @@ bool DroneWiFiTelemetryV4::angleTarget() const {
 bool DroneWiFiTelemetryV4::allowOutputs(bool healthy){
   if(!healthy) {rc.forceDisarm();core.resetGate(input.gateId);}
   live.imu=healthy;live.rc=rc.state();live.applied=settings.generation;
-  live.failsafe=!healthy||!input.storageReady||!live.rc.signalValid||live.gyro!=dwt::CAL_OK||input.writing;
+  live.failsafe=!healthy||!input.setupReady||!input.storageReady||!live.rc.signalValid||live.gyro!=dwt::CAL_OK||input.writing;
   if(!core.publish(live,input.epoch)){rc.forceDisarm();live.rc=rc.state();return false;}
   return live.rc.armed&&healthy&&!live.failsafe;
 }

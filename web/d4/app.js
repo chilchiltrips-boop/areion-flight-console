@@ -1,4 +1,9 @@
 import {DroneWiFi,schema} from './transport.js';
+import {SerialChannel} from './serial.js';
+import {loadD4Release} from './release.js';
+import {flashPort} from '../firmware-flash.js';
+import {monitorOffline} from '../offline.js';
+let deviceInfo=null,flashReceipt=null;
 import {groups,defaults,equal,neutral,pinNames,modeName,sourceName,escName,Capture} from './model.js';
 import {SensorCheck,poses} from '../calibration.js';
 const $=s=>document.querySelector(s), sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -15,19 +20,49 @@ const data=g=>draft[g]??settings[g]?.values??defaults(g);
 function notify(s,error=false){$('#notice').textContent=s;$('#notice').classList.toggle('error',error);}
 function requireEdit(){if(!editing())throw Error('Connect with the edit key; disarm, stop AP input, and wait for fresh telemetry / gyro completion.');}
 function stopControl(){controlOn=false;controlEpoch++;clearTimeout(controlTimer);controlChannels=neutral(settings.RX?.values??defaults('RX'));rcPending=false;}
-function disconnect(message='Disconnected. AP RC stopped. PPM remains independent.'){
-  stopControl();clearTimeout(pollTimer);clearInterval(keepTimer);epoch++;connected=false;fc=null;hello=null;live=null;lastSample=null;lastAdvance=0;received=0;settings={};draft={};capture=null; sensor.stop();$('#link').textContent='Offline';notify(message);render();
+async function disconnect(message='Disconnected. AP RC stopped. PPM remains independent.'){
+  const old=fc;stopControl();clearTimeout(pollTimer);clearInterval(keepTimer);epoch++;connected=false;fc=null;hello=null;deviceInfo=null;live=null;lastSample=null;lastAdvance=0;received=0;settings={};draft={};capture=null; sensor.stop();$('#link').textContent='Offline';notify(message);render();
+  if(old){try{if(old.owner)await old.release();}catch{}finally{await old.close().catch(()=>{});}}
 }
 async function connect(){
-  disconnect('Connecting to D4…');const e=epoch,x=new DroneWiFi();
+  if(connected)throw Error('Disconnect before changing connection.');
+  let x;
   try{
-    const info=await x.hello();const values={};for(const g of groups) values[g]=await x.get(g);
-    const key=$('#key').value;if(key) await x.claim(key);
-    if(e!==epoch)return;fc=x;hello=info;settings=values;draft=Object.fromEntries(groups.map(g=>[g,{...values[g].values}]));
-    connected=true;$('#link').textContent=x.owner?'D4 · Editor':'D4 · Read only';$('#key').value='';
-    notify(x.owner?'Connected. All seven groups read.':'Connected read-only. Enter edit key and reconnect to change settings.');
-    render();poll(e);keepTimer=setInterval(async()=>{if(!fc?.owner||busy||e!==epoch)return;try{await x.keep();}catch(err){if(e===epoch){stopControl();notify('Editor session lost: '+err.message,true);fc.owner=0;render();}}},1000);
-  }catch(err){if(e===epoch)disconnect('Connection failed: '+err.message+'. Check drone Wi-Fi and local network permission.');}
+    const usb=$('#connection').value==='usb';
+    if(usb){
+      if(!navigator.serial)throw Error('USB requires Chrome or Edge with Web Serial.');
+      const port=await navigator.serial.requestPort();
+      const channel=new SerialChannel(port);x=new DroneWiFi(undefined,channel);await channel.open();
+    }else x=new DroneWiFi();
+    const e=++epoch,info=await x.hello();
+    deviceInfo=await x.info().catch(err=>{if(usb||err.message!=='SESSION')throw err;return {version:'legacy D4',device:null};});
+    const values={};for(const g of groups)values[g]=await x.get(g);
+    const key=$('#key').value;
+    if(usb)await x.claimUSB();else if(key)await x.claim(key);
+    if(e!==epoch){await x.close();return;}
+    fc=x;hello=info;settings=values;draft=Object.fromEntries(groups.map(g=>[g,{...values[g].values}]));
+    connected=true;$('#key').value='';
+    $('#session').textContent='AREION D4 · '+deviceInfo.version+' · '+x.kind.toUpperCase()+' · '+(deviceInfo.device??'legacy')+(deviceInfo.setupReady===false?' · Setup required':'');
+    let message=x.owner?'Connected. All seven groups read.':'Read-only. Enter Wi-Fi edit key and reconnect to edit.';
+    if(flashReceipt&&deviceInfo.device===flashReceipt.device&&x.boot!==flashReceipt.boot&&deviceInfo.version===flashReceipt.version){message='Firmware version and device verified after reboot: '+deviceInfo.version;flashReceipt=null;}
+    notify(message);render();poll(e);keepTimer=setInterval(async()=>{if(!fc?.owner||busy||e!==epoch)return;try{await x.keep();}catch(err){if(e===epoch){stopControl();notify('Editor session lost: '+err.message,true);fc.owner=0;render();}}},1000);
+  }catch(err){await x?.close().catch(()=>{});await disconnect('Connection failed: '+err.message+'. Check USB cable / serial monitor or Wi-Fi local-network permission.');}
+}
+async function updateFirmware(){
+  requireEdit();if(fc.kind!=='usb'||!deviceInfo?.device||live.valid||live.escPending||!live.imuHealthy||live.gyroState!==2)throw Error('Use USB with propellers removed, motor battery and transmitter disconnected; gyro ready, no pending ESC calibration.');
+  const x=fc,oldInfo=deviceInfo;
+  notify('Checking dedicated D4 release and image hashes…');
+  const release=await loadD4Release();
+  if(!confirm('Write verified AREION D4 '+release.version+' over USB? Remove propellers, disconnect motor power and turn off transmitter. Leave USB attached. Settings are retained.'))return;
+  const l=await x.live();if(l.armed||l.valid||l.escPending||l.gyroState!==2)throw Error('FC is no longer safe for updating.');
+  // Reclaim if large download expired the owner lease.
+  await x.claimUSB();
+  const result=await x.action('FLASH_PREP');if(result[0]!=='FLASH_READY')throw Error('FC did not lock outputs.');
+  const port=x.channel.port;
+  flashReceipt={device:oldInfo.device,boot:x.boot,version:release.version};
+  await disconnect('FC locked for USB update. Do not unplug.');
+  await flashPort(port,release,'update',(n,msg)=>notify(n+'% · '+msg));
+  notify('USB write and readback complete. Reconnect USB to verify version and device. If needed, manually reset the FC.');
 }
 async function poll(e){
   if(e!==epoch||!fc)return;const x=fc;
@@ -68,7 +103,7 @@ function metric(label,k){return '<div class="metric"><span>'+label+'</span><stro
 function bars(motor=false){return Array.from({length:motor?4:8},(_,i)=>'<div class="barrow"><span>'+(motor?'Motor '+(i+1):'CH'+(i+1)+' '+pinNames[i])+'</span><div class="bar"><i data-bar="'+(motor?'m':'ch')+(i+1)+'"></i></div><span data-live="'+(motor?'m':'ch')+(i+1)+'">—</span></div>').join('');}
 function metrics(){return '<div class="metrics">'+[['Input source','source'],['Active input','activeSource'],['Flight mode','mode'],['Armed','armed'],['Signal','valid'],['Failsafe','failsafe'],['IMU','imuHealthy'],['Loop (µs)','dtUs'],['Overruns','overruns'],['Storage','storageOK'],['Angle weight','angleWeight'],['RC age (ms)','ageMs']].map(([a,b])=>metric(a,b)).join('')+'</div>';}
 function imu(){return '<div class="metrics">'+[['Roll °','kalmanRoll'],['Pitch °','kalmanPitch'],['Gyro samples','gyroSamples'],['Gyro state','gyroState'],['Roll rate','rateRoll'],['Pitch rate','ratePitch'],['Yaw rate','rateYaw'],['Acc X (g)','accX'],['Acc Y (g)','accY'],['Acc Z (g)','accZ'],['Bias roll','biasRoll'],['Bias pitch','biasPitch'],['Bias yaw','biasYaw']].map(([a,b])=>metric(a,b)).join('')+'</div>';}
-function esc(){return '<p class="callout">Remove propellers. Do not schedule with motors armed. On a supported build, schedule once, restart, and confirm locally; an ordinary boot never runs calibration.</p><div class="metrics">'+metric('ESC state','escState')+metric('Pending restart','escPending')+'</div><p>'+ (hello?.escPin?'Boot-confirmation capability available. On the 4.0.1 no-GPIO build, use USB Serial Monitor at 115200 to type ESC CONFIRM during the 30-second boot window.':'Current firmware has no enabled boot confirmation. Install 4.0.1 for the USB-confirm option.')+'</p><div class="actions">'+btn('escSchedule','Schedule next startup','danger')+btn('escCancel','Cancel request')+'</div>'+bars(true);}
+function esc(){return '<p class="callout">Remove propellers. Do not schedule with motors armed. On a supported build, schedule once, restart, and confirm locally; an ordinary boot never runs calibration.</p><div class="metrics">'+metric('ESC state','escState')+metric('Pending restart','escPending')+'</div><p>'+ (hello?.escPin?'Boot-confirmation capability available. On the default D4 build, use USB Serial Monitor at 115200 to type ESC CONFIRM during the 30-second boot window.':'Current firmware has no enabled boot confirmation. Install D4 v1.0.0 for the USB-confirm option.')+'</p><div class="actions">'+btn('escSchedule','Schedule next startup','danger')+btn('escCancel','Cancel request')+'</div>'+bars(true);}
 function inputPanel(){return block('Eight corrected RC channels (µs)',bars()+ '<p>Raw transmitter values are not exposed by D4. Adjust trim and endpoints on the radio; these bars show flight-controller values.</p>');}
 function apPanel(){return block('Wi-Fi AP input · bench controls','<p class="callout">Experimental HTTP control. Test with propellers removed and motor power disconnected. No background streaming, no automatic arm. PPM is never overridden.</p><div class="actions">'+btn('apStart','Enable neutral stream')+btn('apStop','Stop AP stream','danger')+btn('armWindow','Request arm window','danger')+btn('apDisarm','Disarm AP','danger')+btn('mode1','Angle')+btn('mode2','Rate')+'</div><div class="fields">'+pinNames.map((n,i)=>'<label>'+n+' <output id="raw'+i+'">'+controlChannels[i]+'</output><input type="range" data-rc="'+i+'" min="1000" max="2000" step="1" value="'+controlChannels[i]+'" '+(!controlOn?'disabled':'')+'></label>').join('')+'</div><p id="ap-note">Stream stopped.</p><p>Arm acceptance is shown only by live FC status. After an arm-window request, use the normal corrected yaw gesture. Stop sends no more RC; firmware applies its timeout.</p>');}
 function transmitter(){
@@ -87,7 +122,7 @@ function transmitter(){
 }
 function wizard(){
   const content=[
-    block('Before setup','<p>Connect to the FC AP and claim editing with the private device key. Remove propellers, disconnect ESC motor power and power the FC safely for setup. Use the existing PPM radio independently.</p><div class="checks">'+check('safe','Propellers removed and motor battery / motor power disconnected.')+check('stationary','Frame secure on a stable bench.')+'</div>'+metrics()),
+    block('Before setup','<p>Connect over USB, or connect to the FC AP with its private edit key. Remove propellers, disconnect ESC motor power and power the FC safely for setup. Use the existing PPM radio independently.</p><div class="checks">'+check('safe','Propellers removed and motor battery / motor power disconnected.')+check('stationary','Frame secure on a stable bench.')+'</div>'+metrics()),
     block('Fixed hardware','<p>XIAO ESP32-C6 · MPU6050 · quad X · PWM 250 Hz / 12 bit.</p><div class="table-wrap"><table><tr><th>Function</th><th>Pin</th></tr><tr><td>Motors 1–4</td><td>D0, D1, D2, D3</td></tr><tr><td>MPU6050 I²C</td><td>D4 SDA / D5 SCL</td></tr><tr><td>PPM</td><td>D10</td></tr></table></div>'+check('hardware','Wiring, motor order and orientation verified, no powered motors.')),
     block('Gyroscope · FC calibration',imu()+'<p>2000 stationary samples on FC; calculated at startup and on calibration request. No bias is invented or stored in the browser.</p>'+btn('gyro','Recalibrate gyro'))+block('Accelerometer additive offsets (g)',editor('ACCEL')+'<div class="actions">'+btn('level','Capture level')+btn('six','Six-face capture')+btn('sensorStop','Stop capture')+btn('applyAcc','Use measured offsets')+btn('saveACCEL','Save offsets','primary')+'</div><p id="sensor-note"></p>'+check('levelVerified','Level orientation / offset result checked.')),
     block('Control source',editor('SOURCE')+'<p>PPM is default. Save the selected source to FC NVS; AP remains available for telemetry. No automatic fallback or arm.</p>'+btn('saveSOURCE','Save source','primary')),
@@ -106,6 +141,9 @@ function render(){
 }
 function updateLive(){
   const ok=fresh();
+  $('#usbKey').disabled=busy||!editing()||fc?.kind!=='usb';
+  $('#flash').disabled=busy||!editing()||fc?.kind!=='usb'||!deviceInfo?.device;
+  $('#connect').disabled=busy||connected;$('#disconnect').disabled=busy||!connected;
   $('#link').textContent=connected?(ok?(fc?.owner?'D4 · Editor':'D4 · Read only'):'D4 · Waiting'):'Offline';
   $('#sample').textContent=ok?'Live · '+scope.length+' samples':'No fresh telemetry';
   for(const el of document.querySelectorAll('[data-live]')){
@@ -121,14 +159,14 @@ function updateLive(){
   if($('#ap-note'))$('#ap-note').textContent=(controlOn?'Streaming AP frames':'AP stream stopped')+' · neutral observed: '+(apNeutralSeen?'yes':'no')+' · '+(ok&&live.failsafe?'failsafe ON':'');
   for(const el of document.querySelectorAll('[data-action]')){
     const a=el.dataset.action;
-    if(['saveRX','saveArming','saveACCEL','saveSOURCE','saveFlight','reviewSave','saveSelected','gyro','escSchedule','escCancel','level','six','applyAcc','apStart','apNeutral','verifyRestart'].includes(a))el.disabled=busy||!editing()||(a==='escSchedule'&&!hello?.escPin);
+    if(['saveRX','saveArming','saveACCEL','saveSOURCE','saveFlight','reviewSave','saveSelected','gyro','escSchedule','escCancel','level','six','applyAcc','apStart','apNeutral','verifyRestart'].includes(a))el.disabled=busy||!editing()||(a==='escSchedule'&&!hello?.escPin)||(['apStart','apNeutral'].includes(a)&&fc?.kind==='usb');
     else if(['armWindow','apDisarm','mode1','mode2'].includes(a))el.disabled=busy||!controlOn||!ok||live.source!==1||!fc?.owner;
     else el.disabled=busy;
   }
 }
 function requireSafe(){if(!checks.safe&&!window.confirm('Confirm propellers removed and motor power disconnected for bench testing.'))throw Error('Bench confirmation required.');}
 function startControl(onlyNeutral=false){
-  requireEdit();requireSafe();if(live.source!==1||data('SOURCE').inputSource!==1)throw Error('Save Wi-Fi AP source first.');
+  requireEdit();requireSafe();if(fc.kind==='usb')throw Error('Switch connection to Wi-Fi AP for the neutral RC test.');if(live.source!==1||data('SOURCE').inputSource!==1)throw Error('Save Wi-Fi AP source first.');
   stopControl();controlChannels=neutral(settings.RX.values);controlOn=true;apNeutralSeen=false;const ce=controlEpoch,x=fc;
   async function send(){if(ce!==controlEpoch||!controlOn||!connected||document.hidden||!fresh()){stopControl();render();return;}
     const t=performance.now();try{await x.control(onlyNeutral?neutral(settings.RX.values):controlChannels.slice());}
@@ -159,7 +197,7 @@ async function action(a){
   if(a==='finishRange'){rangeEvidence=capture?.endpoints()?capture:null;capture=null;notify(rangeEvidence?'Four stick endpoints verified.':'Endpoint range insufficient. Adjust transmitter endpoints and repeat.',!rangeEvidence);return;}
   if(a==='apStart'||a==='apNeutral'){startControl(a==='apNeutral');return;}
   if(a==='apStop'){stopControl();render();return;}
-  if(a==='armWindow'){requireSafe();if(!fresh()||!controlOn||live.armed)throw Error('Fresh neutral AP required');await fc.action('ARM');notify('Arm window accepted; FC remains disarmed until the normal yaw gesture succeeds.');return;}
+  if(a==='armWindow'){if(deviceInfo?.setupReady===false)throw Error('Finish setup first.');requireSafe();if(!fresh()||!controlOn||live.armed)throw Error('Fresh neutral AP required');await fc.action('ARM');notify('Arm window accepted; FC remains disarmed until the normal yaw gesture succeeds.');return;}
   if(a==='apDisarm'){try{await fc.action('DISARM');}finally{stopControl();render();}notify('AP disarm requested; verify LIVE Armed = NO.');return;}
   if(a==='mode1'||a==='mode2'){await fc.action('MODE',+a.slice(-1));return;}
   if(a==='gyro'){requireEdit();requireSafe();await fc.action('GYRO');notify('Gyro calibration requested; keep frame stationary.');return;}
@@ -174,16 +212,23 @@ async function action(a){
   if(['saveRX','saveACCEL','saveSOURCE'].includes(a)){await saveGroup(a.slice(4));render();return;}
   if(a==='escSchedule'){requireEdit();if(!hello?.escPin)throw Error('Boot confirmation unavailable');if(!confirm('ESC calibration can drive all motors at high output. Remove all propellers. Schedule a one-shot request for the next boot?'))return;await fc.action('ESC_SCHEDULE');const l=await fc.live();if(!l.escPending)throw Error('ESC schedule not verified.');notify('ESC schedule verified. Next boot requires local confirmation; no automatic retry.');return;}
   if(a==='escCancel'){requireEdit();await fc.action('ESC_CANCEL');if((await fc.live()).escPending)throw Error('Cancellation not verified');notify('ESC schedule cancelled.');return;}
-  if(a==='reviewSave'){requireEdit();if(['SOURCE','RX','ARMING','ACCEL'].some(g=>!equal(g,data(g),settings[g].values)))throw Error('Return to the input or IMU steps to save and re-verify changed settings.');await saveChanged(groups);const expected=Object.fromEntries(groups.map(g=>[g,{...settings[g],values:{...settings[g].values}}]));await refreshGroups();if(groups.some(g=>settings[g].revision!==expected[g].revision||!equal(g,settings[g].values,expected[g].values)))throw Error('Readback mismatch');await applied(hello.generation);receipt={boot:fc.boot,groups:expected,verified:false};notify('All groups verified. Restart the same FC.');render();return;}
-  if(a==='verifyRestart'){requireEdit();if(!receipt||!checks.sameBoard||fc.boot===receipt.boot)throw Error('Restart the same FC and reconnect first.');await refreshGroups();if(groups.some(g=>settings[g].revision!==receipt.groups[g].revision||!equal(g,settings[g].values,receipt.groups[g].values)))throw Error('Restart readback mismatch.');const l=await applied(hello.generation);if(l.gyroState!==2||l.gyroSamples!==2000||!l.imuHealthy||l.escPending)throw Error('Wait for gyro or resolve pending ESC calibration.');receipt.verified=true;notify('Restart verified: all settings persisted and gyro is ready.');render();return;}
-  if(a==='finish'){if(!receipt?.verified||!fresh()||live.armed||!live.imuHealthy||!live.storageOK)throw Error('Verify restart before finishing.');page='live';render();notify('Setup complete. FC remains disarmed. PPM uses normal transmitter gestures; AP requires an explicit arm window and yaw gesture.');return;}
+  if(a==='reviewSave'){requireEdit();if(['SOURCE','RX','ARMING','ACCEL'].some(g=>!equal(g,data(g),settings[g].values)))throw Error('Return to the input or IMU steps to save and re-verify changed settings.');await saveChanged(groups);const expected=Object.fromEntries(groups.map(g=>[g,{...settings[g],values:{...settings[g].values}}]));await refreshGroups();if(groups.some(g=>settings[g].revision!==expected[g].revision||!equal(g,settings[g].values,expected[g].values)))throw Error('Readback mismatch');await applied(hello.generation);receipt={boot:fc.boot,device:deviceInfo?.device,groups:expected,verified:false};notify('All groups verified. Restart the same FC.');render();return;}
+  if(a==='verifyRestart'){requireEdit();if(!receipt||!checks.sameBoard||fc.boot===receipt.boot||(receipt.device&&deviceInfo?.device!==receipt.device))throw Error('Restart the same FC and reconnect first.');await refreshGroups();if(groups.some(g=>settings[g].revision!==receipt.groups[g].revision||!equal(g,settings[g].values,receipt.groups[g].values)))throw Error('Restart readback mismatch.');const l=await applied(hello.generation);if(l.gyroState!==2||l.gyroSamples!==2000||!l.imuHealthy||l.escPending)throw Error('Wait for gyro or resolve pending ESC calibration.');receipt.verified=true;notify('Restart verified: all settings persisted and gyro is ready.');render();return;}
+  if(a==='finish'){if(!receipt?.verified||!fresh()||live.armed||!live.imuHealthy||!live.storageOK)throw Error('Verify restart before finishing.');if(deviceInfo?.device){requireEdit();const r=await fc.action('SETUP_COMPLETE');if(r[0]!=='SETUP_READY'||!(await fc.info()).setupReady)throw Error('Setup unlock readback failed.');deviceInfo.setupReady=true;$('#session').textContent=$('#session').textContent.replace(' · Setup required','');}page='live';render();notify('Setup complete. FC remains disarmed. PPM uses normal transmitter gestures; AP requires an explicit arm window and yaw gesture.');return;}
   if(a==='export'){const text=[schema.live.join(','),...scope.map(l=>schema.live.map(k=>l[k]).join(','))].join('\n');const url=URL.createObjectURL(new Blob([text],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='areion-d4-telemetry.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;}
 }
 document.addEventListener('input',e=>{const t=e.target;if(t.dataset.group){draft[t.dataset.group]??={...defaults(t.dataset.group)};draft[t.dataset.group][t.dataset.field]=t.value===''?NaN:Number(t.value);if(receipt)receipt.verified=false;}
   if(t.dataset.check)checks[t.dataset.check]=t.checked;
   if(t.dataset.rc!==undefined&&controlOn&&page==='live'){controlChannels[+t.dataset.rc]=+t.value;$('#raw'+t.dataset.rc).textContent=t.value;}
 });
-document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b||b.disabled||busy)return;if(b.id==='connect'){if(!['localhost','127.0.0.1'].includes(location.hostname)||!['5173','8080'].includes(location.port)){notify('Use the local launcher (python3 scripts/serve-d4.py). Public pages cannot connect directly to the FC.',true);return;}busy=true;try{await connect();}finally{busy=false;updateLive();}return;}if(b.id==='disconnect'){disconnect();return;}
+document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b||b.disabled||busy)return;if(['connect','disconnect','usbKey','flash'].includes(b.id)){
+    busy=true;updateLive();try{
+      if(b.id==='connect')await connect();
+      else if(b.id==='disconnect')await disconnect();
+      else if(b.id==='usbKey'){requireEdit();const secret=await fc.usbKey();prompt('Copy your private Wi-Fi edit key. Do not publish it.',secret);}
+      else await updateFirmware();
+    }catch(err){notify(err.message,true);}finally{busy=false;updateLive();}return;}
+
   if(b.dataset.page){stopControl();sensor.stop();capture=null;page=b.dataset.page;render();return;}
   if(b.dataset.step!==undefined){step=+b.dataset.step;render();return;}
   if(b.dataset.selectgroup){selectedGroup=b.dataset.selectgroup;render();return;}
@@ -193,3 +238,5 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden){stopContro
 window.addEventListener('pagehide',stopControl);
 window.addEventListener('blur',()=>{if(controlOn){stopControl();render();}});
 render();
+
+monitorOffline({workers:navigator.serviceWorker,core:document.querySelector('meta[name=areion-core]')?.content,update:({detail})=>{$('#offline-note').textContent=detail;}});

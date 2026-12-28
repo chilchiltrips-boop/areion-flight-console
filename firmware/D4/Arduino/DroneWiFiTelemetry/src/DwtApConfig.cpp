@@ -82,7 +82,7 @@ const char* DwtApConfig::readLine(Stream& io){
 void DwtApConfig::command(const char* cmd,Stream& io,bool writable){
   if(!strcmp(cmd,"WIFI HELP")||!strcmp(cmd,"HELP")){
     io.println("WIFI SHOW | WIFI NAME <ssid> | WIFI PASS <password> | WIFI SAVE");
-    io.println("WIFI CANCEL | WIFI RESET (stage defaults) | WIFI HELP");
+    io.println("WIFI CANCEL | WIFI RESET (stage defaults) | WIFI HELP | KEY SHOW");
     io.println("SAVE while disarmed, then power cycle. Passwords are never printed.");
     return;
   }

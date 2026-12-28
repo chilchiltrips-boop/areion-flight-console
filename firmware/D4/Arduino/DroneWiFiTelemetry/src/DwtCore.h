@@ -41,7 +41,7 @@ struct Inputs {
   Frame frame;
   uint32_t epoch=1, gateTime=0, gateId=0;
   int apMode=1;
-  bool writing=false, gyroRequest=false,storageReady=false;
+  bool writing=false, gyroRequest=false,storageReady=false,setupReady=false;
 };
 class Flash {
 public:
@@ -80,11 +80,11 @@ public:
 class Core {
 public:
   // init, bootESC and finishESC run before network processing starts.
-  void init(Flash* f,uint32_t bootId,const char* key,bool hasEscPin);
+  void init(Flash* f,uint32_t bootId,const char* key,bool hasEscPin,const char* deviceId="unknown");
   bool bootESC();
   void finishESC(bool success);
   // Serialized by the transport task(s). No flash or packets in the FC loop.
-  std::string request(const std::string& data,uint32_t now,uint32_t randomToken);
+  std::string request(const std::string& data,uint32_t now,uint32_t randomToken,bool usb=false);
   void tick(uint32_t now);
   bool serialAccess(bool saving);
   void serialDone();
@@ -103,7 +103,8 @@ private:
   bool storage=false,escPin=false,pending=false;
   int esc=ESC_OFF;
   uint32_t boot=0,token=0,ownerAt=0,nonce=0,lastSeq=0,lastCtrl=0;
-  std::string password,previous,reply;
+  bool ownerUsb=false;
+  std::string password,device,previous,reply;
   void clearStream();
   bool writeGroup(int g,const Values& v,uint32_t rev);
   bool saveEsc(int state);

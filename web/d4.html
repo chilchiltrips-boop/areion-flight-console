@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#101a24"><title>AREION D4 Flight Console</title>
+<meta name="areion-core" content="__AREION_CORE__"><meta name="theme-color" content="#101a24"><title>AREION D4 Flight Console</title>
 <link rel="stylesheet" href="./d4/style.css">
 </head><body>
 <header class="top"><a class="brand" href="./d4.html"><span class="brand-mark">A</span><span>AREION <small>FLIGHT CONSOLE · D4</small></span></a><nav aria-label="Console">
 <button data-page="home">Home</button><button data-page="wizard">Setup wizard</button><button data-page="live">Flight data</button><button data-page="settings">Settings</button><button data-page="assembly">Assembly</button><a href="./index.html">Legacy A1</a></nav><span id="link" class="pill">Offline</span></header>
-<main><section class="connect"><div><label for="key">Device edit key</label><input id="key" type="password" autocomplete="off" placeholder="Private firmware key"><button id="connect" class="primary">Connect</button><button id="disconnect">Disconnect</button></div><p id="conn-note">Join aerion_drone Wi-Fi, open this console on localhost:5173. Read-only connection does not require a key.</p></section>
-<div id="notice" role="status" aria-live="polite"></div>
+<main><section class="connect"><div><label for="connection">Connection</label><select id="connection"><option value="usb">USB cable</option><option value="wifi">Wi-Fi AP</option></select><label for="key">Wi-Fi device edit key</label><input id="key" type="password" autocomplete="off" placeholder="Optional for read-only"><button id="connect" class="primary">Connect</button><button id="disconnect">Disconnect</button><button id="usbKey">Show Wi-Fi key (USB)</button><button id="flash">Update firmware via USB</button></div><p id="conn-note">USB: connect FC with data cable and close Arduino Serial Monitor. Wi-Fi: join aerion_drone and allow browser local network access. Open this console online first.</p></section>
+<p id="offline-note"></p><div id="notice" role="status" aria-live="polite"></div>
 <section id="page"></section>
 <footer><span id="session">D4 protocol · 192.168.4.1</span><span id="sample">No telemetry</span></footer>
 </main><script type="module" src="./d4/app.js"></script></body></html>

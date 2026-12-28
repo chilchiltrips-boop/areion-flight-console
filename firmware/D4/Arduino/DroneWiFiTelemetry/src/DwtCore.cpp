@@ -1,4 +1,5 @@
 #include "DwtCore.h"
+#include "DwtVersion.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -8,7 +9,7 @@
 namespace dwt {
 bool webOrigin(const char* origin){
   if(!origin)return false;
-  const char* allowed[]={"http://192.168.4.1","http://localhost:8080","http://127.0.0.1:8080",
+  const char* allowed[]={"https://chilchiltrips-boop.github.io","http://192.168.4.1","http://localhost:8080","http://127.0.0.1:8080",
                          "http://localhost:5173","http://127.0.0.1:5173"};
   for(auto match:allowed)if(!strcmp(match,origin))return true;
   return false;
@@ -53,8 +54,8 @@ bool Core::saveEsc(int state){
   esc=state;
   return true;
 }
-void Core::init(Flash* f,uint32_t b,const char* key,bool hasPin){
-  store=f; storage=f!=nullptr; boot=b?b:1; password=key; escPin=hasPin;
+void Core::init(Flash* f,uint32_t b,const char* key,bool hasPin,const char* deviceId){
+  store=f; storage=f!=nullptr; boot=b?b:1; password=key; device=deviceId; escPin=hasPin;
   for(int i=0;store&&i<COUNT;i++){
     if(!store->exists(specs[i].name)) continue;
     Record r{};
@@ -68,6 +69,8 @@ void Core::init(Flash* f,uint32_t b,const char* key,bool hasPin){
     if(!store->read("escOnce",&v,sizeof v)||v<0||v>ESC_REQUESTED){storage=false;esc=ESC_FAILED;}
     else { esc=v;pending=v==ESC_REQUESTED; }
   }
+  uint32_t setup=0;
+  in.setupReady=store&&store->exists("setupV1")&&store->read("setupV1",&setup,sizeof setup)&&setup==0x44345331;
   in.apMode=int(cfg.at(MODE));
   in.storageReady=storage;
 }
@@ -174,6 +177,26 @@ std::string Core::snapshot(){
 // All callers hold the network mutex. A successful SAVE has passed NVS readback.
 std::string Core::execute(const char* op,char** a,int n,uint32_t now,uint32_t stamp,uint32_t seq){
   if(!strcmp(op,"KEEP")&&!n) return "OK,KEPT";
+  if(ownerUsb&&(!strcmp(op,"RC")||(!strcmp(op,"ACT")&&n&&(!strcmp(a[0],"ARM")||!strcmp(a[0],"MODE"))))) return "ERR,USB_CONFIG_ONLY";
+  if(!strcmp(op,"ACT")&&n==1&&!strcmp(a[0],"SETUP_COMPLETE")){
+    for(int i=0;i<COUNT;i++)if((i!=MODE||cfg.at(SOURCE)==1)&&!cfg.rev[i])return "ERR,SETUP_GROUPS";
+    if(!storage)return "ERR,STORAGE";
+    {Guard g(mux);
+      if(live.rc.armed||!live.imu||live.gyro!=CAL_OK||pending||in.writing||in.gyroRequest)return "ERR,LOCKED";
+      if(in.setupReady)return "OK,SETUP_READY";
+      in.writing=true;clearStream();
+    }
+    const uint32_t marker=0x44345331;uint32_t readback=0;
+    const bool saved=store->write("setupV1",&marker,sizeof marker)&&store->read("setupV1",&readback,sizeof readback)&&readback==marker;
+    {Guard g(mux);in.setupReady=saved;in.writing=false;}
+    return saved?"OK,SETUP_READY":"ERR,STORAGE";
+  }
+  if(!strcmp(op,"ACT")&&n==1&&!strcmp(a[0],"FLASH_PREP")){
+    Guard g(mux);
+    if(!ownerUsb||live.rc.armed||live.rc.signalValid||pending||in.gyroRequest||live.gyro!=CAL_OK||in.writing) return "ERR,LOCKED";
+    in.writing=true;clearStream();return "OK,FLASH_READY";
+  }
+  {Guard g(mux);if(in.writing)return "ERR,LOCKED";}
   if(!strcmp(op,"RC")){
     if(n!=8) return "ERR,COUNT";
     if(cfg.at(SOURCE)!=1) return "ERR,PPM_SELECTED";
@@ -199,7 +222,7 @@ std::string Core::execute(const char* op,char** a,int n,uint32_t now,uint32_t st
       if(cfg.at(SOURCE)!=1) return "ERR,PPM_SELECTED";
       Guard g(mux);
       const auto& rc=live.rc;
-      if(!live.imu||live.gyro!=CAL_OK||in.gyroRequest||!in.frame.valid||
+      if(!in.setupReady||!live.imu||live.gyro!=CAL_OK||in.gyroRequest||!in.frame.valid||
          uint32_t(now-in.frame.time)>=uint32_t(cfg.at(RX,4))||!rc.signalValid||rc.armed||
          !rc.armReady||rc.channels[2]>cfg.at(ARMING,3)||
          std::abs(int(rc.channels[0])-1500)>60||std::abs(int(rc.channels[1])-1500)>60||
@@ -254,7 +277,7 @@ std::string Core::execute(const char* op,char** a,int n,uint32_t now,uint32_t st
   if(escAction) return pending?"OK,SCHEDULED":"OK,CANCELLED";
   return "OK,SAVED,"+values(id,cfg);
 }
-std::string Core::request(const std::string& data,uint32_t now,uint32_t rnd){
+std::string Core::request(const std::string& data,uint32_t now,uint32_t rnd,bool usb){
   tick(now);
   if(!data.size()||data.size()>511||data.find('\0')!=std::string::npos) return "";
   // Limited read-only compatibility. Old six-channel writes never enter the FC.
@@ -274,19 +297,21 @@ std::string Core::request(const std::string& data,uint32_t now,uint32_t rnd){
   std::string prefix="D4,"+num(id)+","+num(boot)+","+num(now)+",";
   const char* op=t[2];
   if(!strcmp(op,"HELLO")&&n==3) return prefix+"OK,HELLO,4,"+num(cfg.generation)+","+num(escPin);
+  if(!strcmp(op,"INFO")&&n==3) return prefix+"OK,INFO,AREION_D4," AREION_D4_VERSION ","+device+","+num(in.setupReady);
+  if(!strcmp(op,"USBKEY")&&n==3) return prefix+(usb&&serialAccess(false)&&!password.empty()?"OK,KEY,"+password:"ERR,ACCESS");
   if(!strcmp(op,"LIVE")&&n==3) return prefix+"OK,"+snapshot();
   if(!strcmp(op,"GET")&&n==4){
     int i=group(t[3]);return prefix+(i<0?"ERR,GROUP":"OK,GROUP,"+values(i,cfg));
   }
-  if(!strcmp(op,"CLAIM")&&n==6){
+  if((!strcmp(op,"CLAIM")&&n==6)||(!strcmp(op,"USBCLAIM")&&n==5&&usb)){
     uint32_t b=0,c=0;
-    if(!u32(t[3],b)||b!=boot||!u32(t[4],c)||!c||password.empty()||password!=t[5])return prefix+"ERR,ACCESS";
-    if(token&&nonce!=c) return prefix+"ERR,BUSY";
-    if(!token){token=rnd?rnd:1;nonce=c;ownerAt=now;lastSeq=lastCtrl=0;}
+    if(!u32(t[3],b)||b!=boot||!u32(t[4],c)||!c||(!usb&&(password.empty()||password!=t[5]))|| (n==6&&(password.empty()||password!=t[5])))return prefix+"ERR,ACCESS";
+    if(token&&(nonce!=c||ownerUsb!=usb)) return prefix+"ERR,BUSY";
+    if(!token){token=rnd?rnd:1;ownerUsb=usb;nonce=c;ownerAt=now;lastSeq=lastCtrl=0;}
     return prefix+"OK,OWNER,"+num(token);
   }
   uint32_t k=0,seq=0,stamp=0;
-  if(n<6||!u32(t[3],k)||!token||k!=token||!u32(t[4],seq)||!seq||!u32(t[5],stamp))
+  if(n<6||!u32(t[3],k)||!token||k!=token||ownerUsb!=usb||!u32(t[4],seq)||!seq||!u32(t[5],stamp))
     return prefix+"ERR,SESSION";
   const bool isRC=!strcmp(op,"RC");
   if(!isRC&&data==previous) return prefix+reply;

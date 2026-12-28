@@ -6,9 +6,17 @@ DroneWiFiTelemetryV4 Telemetry;
 // EDIT_KEY is a separate local control key for future D4 clients.
 
 
+#if __has_include("AreionD4Secrets.h")
 #include "AreionD4Secrets.h"
+#endif
+#ifndef AREION_EDIT_KEY
+#define AREION_EDIT_KEY ""
+#endif
+#ifndef AREION_ESC_CONFIRM_PIN
+#define AREION_ESC_CONFIRM_PIN -2
+#endif
 const char *EDIT_KEY = AREION_EDIT_KEY;
-constexpr int ESC_CONFIRM_PIN = AREION_ESC_CONFIRM_PIN; // disabled unless a dedicated active-low switch is wired
+constexpr int ESC_CONFIRM_PIN = AREION_ESC_CONFIRM_PIN; // USB confirmation at boot by default
 float AngleStickScale=0.15f, RateStickScale=0.15f, YawStickScale=0.15f;
 float AccOffsetX=-0.04f, AccOffsetY=0.02f, AccOffsetZ=0.17f;
 bool imuOK=false, calibrating=false;
@@ -188,7 +196,7 @@ void calibrationSample(bool good){
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("DroneWiFiTelemetry 4.0.1 | Type WIFI HELP and press Enter");
+  Serial.println("AREION D4 1.0.0 | WIFI HELP or KEY SHOW");
 
   config.flightModeChannel = 5;
   config.modeLow = 1400;

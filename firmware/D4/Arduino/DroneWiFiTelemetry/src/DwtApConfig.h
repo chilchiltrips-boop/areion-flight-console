@@ -15,7 +15,7 @@ class DwtApConfig {
   struct Record {uint32_t format; char name[33],pass[64];uint8_t reserved[3];uint32_t check;};
   Record initial{},active{},saved{},draft{};
   bool ready=false,nvs=false,corrupt=false;
-  char line[112]{};
+  char line[512]{};
   size_t count=0;
   bool overflow=false,clearNext=false;
   uint32_t lastByte=0;
