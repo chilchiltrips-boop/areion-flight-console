@@ -69,3 +69,13 @@ Remove the propellers before setup and motor calibration. Hardware-in-the-loop i
 ## Development
 
 Run `npm ci`, `npm test` and `npm run build`. The build creates the static app and its offline cache in `dist/`. GitHub Actions tests and publishes this directory to GitHub Pages. The Pages workflow compiles firmware with the pinned board core and packages the USB installer, release images and checksums for offline use. The [desktop source](desktop/README.md) is included for users of the original Python application.
+
+## F450 / DroneWiFiTelemetry D4 edition
+
+The D4 console uses the HTTP /v4 contract; the existing A1 interface and assembly assets remain intact.
+Run `python3 scripts/serve-d4.py` (or `python scripts/serve-d4.py` on Windows), connect your computer to the drone AP, and open `http://127.0.0.1:5173/d4.html`.
+The hosted web page cannot directly access the installed D4's AP due to its origin policy. The D4 edition supports read-only monitoring without a key; editing requires the private key defined in the FC sketch.
+
+The setup wizard reads and verifies the seven settings groups, captures PPM center/range evidence, checks corrected directions and mode switching, checks signal loss, supports IMU calibration, ESC one-shot scheduling, PID and stick settings, and verifies persistence on the same FC after restart. Receiver endpoint and trim adjustments take place on the transmitter itself; they are not D4 flash fields. The wizard never arms the drone. The AP control page is a bench-test interface, not a validated flight link.
+
+See [D4 firmware instructions](firmware/D4/README.md) for the matching Arduino libraries, original PID defaults, and the 4.0.1 ESC boot-confirmation change.
