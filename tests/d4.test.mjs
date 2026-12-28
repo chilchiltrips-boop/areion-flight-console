@@ -41,3 +41,25 @@ test('D4 request validation, full group save/readback, seq streams and reboot',a
   assert.deepEqual(writeSeq,[1,2]);assert.deepEqual(rcSeq,[1,2]);
   assert.equal((await x.live()).armed,0);boot++;await assert.rejects(x.live(),/FC_REBOOTED/);assert.equal(x.owner,0);
 });
+
+test('PPM classroom practice completion does not require numeric target or a loss observation',async()=>{
+  const {ppmPracticeIssue}=await import('../web/d4/model.js');
+  const live={valid:1,activeSource:2,armed:0,ch1:1600,ch2:1450,ch3:1060,ch4:1500,ch5:1000,ch6:2000,ch7:1500,ch8:1500};
+  const centers=new Capture(), endpoints=new Capture();
+  assert.equal(centers.practiced(),false);
+  centers.sample({...live,loopSampleMs:1});
+  endpoints.sample({...live,loopSampleMs:2});
+  assert.equal(centers.practiced(),true);
+  assert.equal(endpoints.practiced(),true);
+  assert.equal(centers.center(defaults('ARMING')),false);
+  assert.equal(endpoints.endpoints(),false);
+  const inputs={fresh:true,live,centerDone:centers.practiced(),endpointsDone:endpoints.practiced(),directions:true,modes:new Set([1,2])};
+  // Reproduce the reported blockage: no RX loss event, yet valid current PPM.
+  assert.equal(ppmPracticeIssue({...inputs,lossSeen:false}),'');
+  assert.match(ppmPracticeIssue({...inputs,endpointsDone:false}),/practice/);
+  assert.match(ppmPracticeIssue({...inputs,directions:false}),/directions/);
+  assert.match(ppmPracticeIssue({...inputs,modes:new Set([1])}),/Angle and Rate/);
+  assert.match(ppmPracticeIssue({...inputs,live:{...live,valid:0}}),/PPM receiver/);
+  assert.match(ppmPracticeIssue({...inputs,live:{...live,armed:1}}),/disarmed/);
+  assert.match(ppmPracticeIssue({...inputs,fresh:false}),/PPM receiver/);
+});

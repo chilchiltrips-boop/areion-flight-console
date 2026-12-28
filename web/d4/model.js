@@ -18,7 +18,19 @@ export class Capture {
     this.last=l.loopSampleMs;this.count++;
     a.forEach((v,i)=>{this.min[i]=Math.min(this.min[i],v);this.max[i]=Math.max(this.max[i],v);this.sum[i]+=v;});return true;
   }
+  practiced(){return this.count>0;}
   center(arm){if(this.count<15||((this.last-this.first)>>>0)<1500)return false;
     return [0,1,3].every(i=>Math.abs(this.sum[i]/this.count-1500)<=60&&this.max[i]-this.min[i]<=40)&&this.max[2]<=arm.throttleLow;}
   endpoints(){return this.count>=20&&[0,1,2,3].every(i=>this.min[i]<=1100&&this.max[i]>=1900);}
+}
+
+// Training captures are browser-only. Numeric accuracy is feedback, not an
+// endpoint/center normalization or NVS write. The operational settings and
+// current receiver link are checked separately in the wizard.
+export function ppmPracticeIssue({fresh,live,centerDone,endpointsDone,directions,modes}){
+  if(!fresh||!live?.valid||live.activeSource!==2||live.armed)return 'Connect a valid disarmed PPM receiver.';
+  if(!centerDone||!endpointsDone)return 'Complete center and endpoint practice.';
+  if(!directions)return 'Confirm the corrected Roll, Pitch, Throttle and Yaw directions.';
+  if(!modes.has(1)||!modes.has(2))return 'Observe both Angle and Rate using the configured mode switch.';
+  return '';
 }

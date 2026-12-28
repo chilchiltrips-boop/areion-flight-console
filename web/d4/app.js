@@ -4,15 +4,15 @@ import {loadD4Release} from './release.js';
 import {flashPort} from '../firmware-flash.js';
 import {monitorOffline} from '../offline.js';
 let deviceInfo=null,flashReceipt=null;
-import {groups,defaults,equal,neutral,pinNames,modeName,sourceName,escName,Capture} from './model.js';
+import {groups,defaults,equal,neutral,pinNames,modeName,sourceName,escName,Capture,ppmPracticeIssue} from './model.js';
 import {SensorCheck,poses} from '../calibration.js';
 const $=s=>document.querySelector(s), sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const html=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const assemblyViewer=new URL('../assembly/viewer.html',import.meta.url).href;
 const stepNames=['Connection & safety','Hardware','IMU calibration','Input source','Transmitter setup','ESC / motors','Flight modes & PID','Review & save','Restart & verify'];
-const txNames=['Receiver link','Stick centers','Stick endpoints','Channel direction','Mode switch','Arming & timeouts','Signal loss','Verify input'];
+const txNames=['Receiver link','Stick centers','Stick endpoints','Channel direction','Mode switch','Arming & timeouts','Verify input'];
 let fc=null,hello=null,live=null,received=0,lastAdvance=0,lastSample=null,epoch=0,connected=false,busy=false,pollTimer,keepTimer,controlTimer,controlOn=false,controlEpoch=0,rcPending=false;
-let page='home',step=0,tx=0,settings={},draft={},checks={},receipt=null,selectedGroup='PID',capture=null,centerEvidence=null,rangeEvidence=null,txModes=new Set(),lossSeen=false,lossBaseline=false,apNeutralSeen=false,scope=[],sensor=new SensorCheck(),sensorSample=null,controlChannels=neutral(defaults('RX'));
+let page='home',step=0,tx=0,settings={},draft={},checks={},receipt=null,selectedGroup='PID',capture=null,centerEvidence=null,rangeEvidence=null,txModes=new Set(),apNeutralSeen=false,scope=[],sensor=new SensorCheck(),sensorSample=null,controlChannels=neutral(defaults('RX'));
 const fresh=()=>connected&&live&&performance.now()-received<500&&performance.now()-lastAdvance<500;
 const editing=()=>fresh()&&fc?.owner&&!live.armed&&live.gyroState!==1&&!controlOn;
 const fieldValue=(g,n)=>draft[g]?.[n]??settings[g]?.values[n]??defaults(g)[n];
@@ -68,8 +68,7 @@ async function poll(e){
   if(e!==epoch||!fc)return;const x=fc;
   try{const l=await x.live();if(e!==epoch)return;received=performance.now();if(l.loopSampleMs!==lastSample){lastSample=l.loopSampleMs;lastAdvance=received;scope.push(l);if(scope.length>3000)scope.shift();
     if(capture)capture.sample(l);
-    if(page==='wizard'&&step===4&&(tx===4||tx===7)&&l.valid&&l.activeSource===2)txModes.add(l.mode);
-    if(page==='wizard'&&step===4&&(tx===6||tx===7)){if(l.activeSource===2&&l.valid&&!l.armed)lossBaseline=true;else if(lossBaseline&&l.activeSource===0&&!l.valid&&l.failsafe&&!l.armed)lossSeen=true;}
+    if(page==='wizard'&&step===4&&(tx===4||tx===txNames.length-1)&&l.valid&&l.activeSource===2)txModes.add(l.mode);
     if(controlOn&&l.source===1&&l.activeSource===1&&l.valid&&!l.armed&&l.ch3<=data('ARMING').throttleLow)apNeutralSeen=true;
     if(sensor.active&&l.imuHealthy&&l.gyroState===2&&!l.armed&&sensorSample!==l.loopSampleMs){sensorSample=l.loopSampleMs;sensor.sample([l.rateRoll,l.ratePitch,l.rateYaw,l.accX,l.accY,l.accZ],received);}
   }live=l;updateLive();
@@ -85,7 +84,14 @@ async function saveGroup(g){
   requireEdit();const prev=settings[g];if(!prev)throw Error('Read group first');
   const intended={...draft[g]};const result=await fc.save({group:g,revision:prev.revision,values:intended});
   const h=await fc.hello();await applied(h.generation);settings[g]=result;draft[g]={...result.values};hello=h;
-  if(g==='RX'||g==='SOURCE'||g==='ARMING'){centerEvidence=rangeEvidence=null;txModes.clear();lossSeen=false;lossBaseline=false;apNeutralSeen=false;}
+  if(g==='SOURCE'&&prev.values.inputSource!==result.values.inputSource){
+    centerEvidence=rangeEvidence=null;txModes.clear();checks.directions=false;
+  }
+  if(g==='RX'){
+    if(schema.groups.RX.some(f=>f.name.startsWith('reverse')&&prev.values[f.name]!==result.values[f.name]))checks.directions=false;
+    if(['flightModeChannel','modeLow','modeHigh','reverse5','reverse6','reverse7','reverse8'].some(n=>prev.values[n]!==result.values[n]))txModes.clear();
+  }
+  if(['RX','SOURCE','ARMING'].includes(g))apNeutralSeen=false;
   notify(g+' saved, read back and applied (revision '+result.revision+').');return result;
 }
 async function saveChanged(gs){
@@ -109,16 +115,15 @@ function apPanel(){return block('Wi-Fi AP input · bench controls','<p class="ca
 function transmitter(){
   const inner=[
     ['Receiver link','Power the receiver correctly; select PPM output on the transmitter. Check all eight channels. '+inputPanel()],
-    ['Stick center','Center roll, pitch and yaw; throttle fully low. Capture for at least 2 seconds. '+btn('center','Capture centers')+'<p id="capture-note"></p>'+inputPanel()],
-    ['Stick endpoints','Move the four axes through their full ranges briefly, then return throttle low and yaw centered. Capture the observed range; adjust TX endpoints if needed. '+btn('range','Start capture')+' '+btn('finishRange','Finish capture')+'<p id="capture-note"></p>'+inputPanel()],
-    ['Channel direction','Set reversals only if the corrected values move in the wrong direction. Save, then repeat center and endpoint checks. '+editor('RX',schema.groups.RX.filter(f=>f.name.startsWith('reverse')))+btn('saveRX','Save reversal group','primary')+inputPanel()+check('directions','I verified corrected Roll/Pitch/Throttle/Yaw directions on the radio.')],
+    ['Stick center · practice','Center roll, pitch and yaw; throttle fully low. Capture for about 2 seconds. This is a browser-only learning exercise; no center values are saved to the FC. '+btn('center','Capture centers')+'<p id="capture-note"></p>'+inputPanel()],
+    ['Stick endpoints · practice','Move all four axes through their full ranges, then return throttle low and yaw centered. The browser shows measured ranges for practice only; no endpoint values are saved to the FC. '+btn('range','Start capture')+' '+btn('finishRange','Finish capture')+'<p id="capture-note"></p>'+inputPanel()],
+    ['Channel direction','Set reversals only if the corrected values move in the wrong direction. These receiver settings are saved; practice captures are not reset. '+editor('RX',schema.groups.RX.filter(f=>f.name.startsWith('reverse')))+btn('saveRX','Save reversal group','primary')+inputPanel()+check('directions','I verified corrected Roll/Pitch/Throttle/Yaw directions on the radio.')],
     ['Mode switch','Low selects Angle; high selects Rate. Mid-band retains previous mode. Save and move the selected switch both ways. '+editor('RX',schema.groups.RX.slice(0,3))+btn('saveRX','Save RX group','primary')+'<p id="mode-evidence"></p>'+metric('Actual mode','mode')],
     ['Arming & timeouts','Settings use the original yaw-right/yaw-left arming logic. No arm is sent by the wizard. '+editor('ARMING')+editor('RX',schema.groups.RX.slice(3,5))+btn('saveArming','Save arming and RX','primary')],
-    ['Signal loss','With throttle low and motors disconnected, switch off the transmitter. Observe invalid/failsafe, then switch it back on. '+metric('Signal','valid')+metric('Failsafe','failsafe')+'<p id="loss-evidence"></p>'],
-    ['Verify input','Repeat center/endpoints if reversals, source or arming settings were saved. Confirm modes, signal loss and radio directions. '+btn('center','Capture centers')+' '+btn('range','Start endpoints')+' '+btn('finishRange','Finish endpoints')+'<p id="capture-note"></p><p id="mode-evidence"></p><p id="loss-evidence"></p>'+inputPanel()]
+    ['Verify input','Review the two browser-only practice captures and confirm corrected directions and both flight modes. Center and endpoint results are not written to the FC. '+btn('center','Capture centers')+' '+btn('range','Start endpoints')+' '+btn('finishRange','Finish endpoints')+'<p id="capture-note"></p><p id="mode-evidence"></p>'+check('directions','I verified corrected Roll/Pitch/Throttle/Yaw directions on the radio.')+inputPanel()]
   ];
   if(data('SOURCE').inputSource===1)return block('AP neutral and timeout check','<p>Settings apply to the selected input. Start a neutral-only stream to validate eight channels, then stop it and confirm FC timeout. No arm or movement is sent.</p>'+editor('RX',schema.groups.RX.slice(3))+editor('ARMING')+btn('saveArming','Save RX & arming','primary')+'<div class="actions">'+btn('apNeutral','Start neutral test')+btn('apStop','Stop and test timeout')+'</div><p id="ap-note"></p>'+inputPanel()+check('apReviewed','Verified neutral channels and timeout after stream stopped.'));
-  return '<p class="muted">Transmitter setup '+(tx+1)+' / '+txNames.length+'</p>'+block(inner[tx][0],inner[tx][1])+'<div class="actions">'+btn('txBack','Previous transmitter step')+btn('txNext','Next transmitter step','primary')+'</div>';
+  return '<p class="muted">Transmitter setup '+(tx+1)+' / '+txNames.length+'</p>'+block(inner[tx][0],inner[tx][1])+'<div class="actions">'+(tx>0?btn('txBack','Previous transmitter step'):'')+(tx<txNames.length-1?btn('txNext','Next transmitter step','primary'):'')+'</div>';
 }
 function wizard(){
   const content=[
@@ -132,7 +137,7 @@ function wizard(){
     block('Review configuration','<p>Review every group, save changed groups one by one, then read back every value and the applied generation. Existing tuned gains are not silently replaced.</p>'+groups.map(g=>'<details><summary>'+g+' · '+(settings[g]&&equal(g,data(g),settings[g].values)?'matches FC':'edited')+'</summary>'+html(JSON.stringify(data(g)))+'</details>').join('')+'<div class="actions">'+btn('reviewSave','Save and verify all groups','primary')+'</div>'+check('review','I reviewed all settings; no arm command has been requested.')),
     block('Restart & verify','<p>Power cycle the same FC after saving. Reconnect to aerion_drone, wait for stationary gyro calibration, then verify the settings readback against the saved receipt. Reconnect the receiver for PPM, or test neutral AP separately.</p>'+check('sameBoard','I restarted and reconnected to the same physical controller.')+btn('verifyRestart','Verify restarted FC','primary')+'<p id="receipt-note">'+(receipt?.verified?'Verified after restart.':'Awaiting verified restart.')+'</p>')
   ];
-  return '<h1>Vehicle setup wizard</h1><div class="layout"><aside class="panel steps">'+stepNames.map((s,i)=>'<button data-step="'+i+'" class="'+(i===step?'active':'')+'" '+(i>step?'disabled':'')+'>'+String(i+1).padStart(2,'0')+' · '+s+'</button>').join('')+'</aside><div>'+content[step]+'<div class="actions">'+btn('back','Back')+(step<8?btn('next','Continue','primary'):btn('finish','Finish setup','primary'))+'</div></div></div>';
+  return '<h1>Vehicle setup wizard</h1><div class="layout"><aside class="panel steps">'+stepNames.map((s,i)=>'<button data-step="'+i+'" class="'+(i===step?'active':'')+'" '+(i>step?'disabled':'')+'>'+String(i+1).padStart(2,'0')+' · '+s+'</button>').join('')+'</aside><div>'+content[step]+'<div class="actions">'+btn('back','Back')+(step<8?(step===4&&data('SOURCE').inputSource!==1&&tx<txNames.length-1?'':btn('next','Continue','primary')):btn('finish','Finish setup','primary'))+'</div></div></div>';
 }
 function render(){
   for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-current',String(b.dataset.page===page));
@@ -152,9 +157,10 @@ function updateLive(){
     if(k==='armed'&&v)el.classList.add('warn');else el.classList.remove('warn');
   }
   for(const el of document.querySelectorAll('[data-bar]')){const k=el.dataset.bar;el.style.width=ok?Math.max(0,Math.min(100,(live[k]-1000)/(k[0]==='m'?1048:1000)*100))+'%':'0%';}
-  if($('#capture-note'))$('#capture-note').textContent=capture?'Capturing '+capture.count+' samples · '+capture.min.slice(0,4).map((v,i)=>Number.isFinite(v)?v+'–'+capture.max[i]:'—').join(' | '):'Centers '+(centerEvidence?'verified':'not verified')+' · endpoints '+(rangeEvidence?'verified':'not verified');
+  if($('#capture-note'))$('#capture-note').textContent=capture?'Capturing '+capture.count+' samples · '+capture.min.slice(0,4).map((v,i)=>Number.isFinite(v)?v+'–'+capture.max[i]:'—').join(' | '):
+    'Centers: '+(centerEvidence?'practice completed ('+(centerEvidence.center(data('ARMING'))?'within target':'review trim / throttle')+')':'practice pending')+
+    ' · Endpoints: '+(rangeEvidence?'practice completed ('+(rangeEvidence.endpoints()?'within target':'review transmitter range')+')':'practice pending')+' · FC calibration values not saved.';
   if($('#mode-evidence'))$('#mode-evidence').textContent='Observed: '+([...txModes].map(modeName).join(', ')||'none');
-  if($('#loss-evidence'))$('#loss-evidence').textContent=lossSeen?'Signal-loss failsafe observed.':'Waiting for loss event.';
   if($('#sensor-note'))$('#sensor-note').textContent=sensor.note+' '+(sensor.ready?'Measured offsets: '+sensor.offsets.map(v=>v.toFixed(4)).join(', '):sensor.active?'Progress '+Math.round(sensor.progress*100)+'% · faces '+sensor.faces.size:'');
   if($('#ap-note'))$('#ap-note').textContent=(controlOn?'Streaming AP frames':'AP stream stopped')+' · neutral observed: '+(apNeutralSeen?'yes':'no')+' · '+(ok&&live.failsafe?'failsafe ON':'');
   for(const el of document.querySelectorAll('[data-action]')){
@@ -174,9 +180,9 @@ function startControl(onlyNeutral=false){
     if(ce===controlEpoch)controlTimer=setTimeout(send,Math.max(0,20-(performance.now()-t)));
   }send();render();
 }
-function captureCenter(){capture=new Capture();const c=capture,e=epoch;setTimeout(()=>{if(e!==epoch||capture!==c)return;centerEvidence=c.center(settings.ARMING.values)?c:null;capture=null;notify(centerEvidence?'Centers verified.':'Centers failed. Keep sticks centered, throttle low and try again.',!centerEvidence);updateLive();},2200);}
+function captureCenter(){capture=new Capture();const c=capture,e=epoch;setTimeout(()=>{if(e!==epoch||capture!==c)return;centerEvidence=c.practiced()?c:null;capture=null;notify(centerEvidence?'Center practice completed. '+(c.center(data('ARMING'))?'Within target. ':'Review trim / throttle if needed. ')+'Nothing saved to FC.':'No valid PPM samples. Repeat center practice.',!centerEvidence);updateLive();},2200);}
 function validateTx(){if(!settings.RX?.revision||!settings.ARMING?.revision||!equal('RX',data('RX'),settings.RX.values)||!equal('ARMING',data('ARMING'),settings.ARMING.values))throw Error('Save RX and arming groups before verifying input.');if(data('SOURCE').inputSource===1){if(controlOn||!apNeutralSeen||!fresh()||!live.failsafe||live.valid||!checks.apReviewed)throw Error('Complete neutral AP stream and timeout check.');return;}
-  if(!fresh()||!live.valid||live.activeSource!==2||!centerEvidence||!rangeEvidence||!checks.directions||txModes.size!==2||!lossSeen)throw Error('Complete center, endpoints, channel direction, both modes, loss and restored PPM link.');}
+  const issue=ppmPracticeIssue({fresh:fresh(),live,centerDone:!!centerEvidence,endpointsDone:!!rangeEvidence,directions:checks.directions,modes:txModes});if(issue)throw Error(issue);}
 function advance(){if(sensor.active||capture||controlOn)throw Error('Finish or stop active capture and input streaming first.');if(!fresh()||live.armed)throw Error('Fresh disarmed FC required.');
   if(step===0&&(!checks.safe||!checks.stationary||!fc.owner))throw Error('Confirm safety and connect as editor.');
   if(step===1&&!checks.hardware)throw Error('Confirm hardware.');
@@ -191,10 +197,10 @@ function advance(){if(sensor.active||capture||controlOn)throw Error('Finish or s
 async function action(a){
   if(a==='next'){advance();return;}if(a==='back'){step=Math.max(0,step-1);render();return;}
   if(a==='txBack'){capture=null;tx=Math.max(0,tx-1);render();return;}
-  if(a==='txNext'){capture=null;tx=Math.min(7,tx+1);render();return;}
+  if(a==='txNext'){capture=null;tx=Math.min(txNames.length-1,tx+1);render();return;}
   if(a==='center'){if(!fresh()||live.activeSource!==2||live.armed)throw Error('Valid disarmed PPM required.');captureCenter();return;}
   if(a==='range'){if(!fresh()||live.activeSource!==2||live.armed)throw Error('Valid disarmed PPM required.');capture=new Capture();rangeEvidence=null;return;}
-  if(a==='finishRange'){rangeEvidence=capture?.endpoints()?capture:null;capture=null;notify(rangeEvidence?'Four stick endpoints verified.':'Endpoint range insufficient. Adjust transmitter endpoints and repeat.',!rangeEvidence);return;}
+  if(a==='finishRange'){rangeEvidence=capture?.practiced()?capture:null;capture=null;notify(rangeEvidence?'Endpoint practice completed. '+(rangeEvidence.endpoints()?'Within target. ':'Review transmitter range if needed. ')+'Nothing saved to FC.':'No valid PPM samples. Start endpoint practice and move the sticks.',!rangeEvidence);return;}
   if(a==='apStart'||a==='apNeutral'){startControl(a==='apNeutral');return;}
   if(a==='apStop'){stopControl();render();return;}
   if(a==='armWindow'){if(deviceInfo?.setupReady===false)throw Error('Finish setup first.');requireSafe();if(!fresh()||!controlOn||live.armed)throw Error('Fresh neutral AP required');await fc.action('ARM');notify('Arm window accepted; FC remains disarmed until the normal yaw gesture succeeds.');return;}
@@ -214,7 +220,7 @@ async function action(a){
   if(a==='escCancel'){requireEdit();await fc.action('ESC_CANCEL');if((await fc.live()).escPending)throw Error('Cancellation not verified');notify('ESC schedule cancelled.');return;}
   if(a==='reviewSave'){requireEdit();if(['SOURCE','RX','ARMING','ACCEL'].some(g=>!equal(g,data(g),settings[g].values)))throw Error('Return to the input or IMU steps to save and re-verify changed settings.');await saveChanged(groups);const expected=Object.fromEntries(groups.map(g=>[g,{...settings[g],values:{...settings[g].values}}]));await refreshGroups();if(groups.some(g=>settings[g].revision!==expected[g].revision||!equal(g,settings[g].values,expected[g].values)))throw Error('Readback mismatch');await applied(hello.generation);receipt={boot:fc.boot,device:deviceInfo?.device,groups:expected,verified:false};notify('All groups verified. Restart the same FC.');render();return;}
   if(a==='verifyRestart'){requireEdit();if(!receipt||!checks.sameBoard||fc.boot===receipt.boot||(receipt.device&&deviceInfo?.device!==receipt.device))throw Error('Restart the same FC and reconnect first.');await refreshGroups();if(groups.some(g=>settings[g].revision!==receipt.groups[g].revision||!equal(g,settings[g].values,receipt.groups[g].values)))throw Error('Restart readback mismatch.');const l=await applied(hello.generation);if(l.gyroState!==2||l.gyroSamples!==2000||!l.imuHealthy||l.escPending)throw Error('Wait for gyro or resolve pending ESC calibration.');receipt.verified=true;notify('Restart verified: all settings persisted and gyro is ready.');render();return;}
-  if(a==='finish'){if(!receipt?.verified||!fresh()||live.armed||!live.imuHealthy||!live.storageOK)throw Error('Verify restart before finishing.');if(deviceInfo?.device){requireEdit();const r=await fc.action('SETUP_COMPLETE');if(r[0]!=='SETUP_READY'||!(await fc.info()).setupReady)throw Error('Setup unlock readback failed.');deviceInfo.setupReady=true;$('#session').textContent=$('#session').textContent.replace(' · Setup required','');}page='live';render();notify('Setup complete. FC remains disarmed. PPM uses normal transmitter gestures; AP requires an explicit arm window and yaw gesture.');return;}
+  if(a==='finish'){if(!receipt?.verified||!fresh()||live.armed||!live.imuHealthy||!live.storageOK)throw Error('Verify restart before finishing.');if(deviceInfo?.device){requireEdit();const r=await fc.action('SETUP_COMPLETE');if(r[0]!=='SETUP_READY'||!(await fc.info()).setupReady)throw Error('Setup unlock readback failed.');deviceInfo.setupReady=true;$('#session').textContent=$('#session').textContent.replace(' · Setup required','');}page='live';render();notify('Setup complete. FC remains disarmed. PPM uses normal transmitter gestures; verify receiver failsafe separately before flight. AP requires an explicit arm window and yaw gesture.');return;}
   if(a==='export'){const text=[schema.live.join(','),...scope.map(l=>schema.live.map(k=>l[k]).join(','))].join('\n');const url=URL.createObjectURL(new Blob([text],{type:'text/csv'}));const a=document.createElement('a');a.href=url;a.download='areion-d4-telemetry.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;}
 }
 document.addEventListener('input',e=>{const t=e.target;if(t.dataset.group){draft[t.dataset.group]??={...defaults(t.dataset.group)};draft[t.dataset.group][t.dataset.field]=t.value===''?NaN:Number(t.value);if(receipt)receipt.verified=false;}
